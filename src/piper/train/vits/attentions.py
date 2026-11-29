@@ -70,8 +70,13 @@ class Encoder(nn.Module):
     def forward(self, x, x_mask, g=None):
         attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
         x = x * x_mask
-        for attn_layer, norm_layer_1, ffn_layer, norm_layer_2 in zip(
-            self.attn_layers, self.norm_layers_1, self.ffn_layers, self.norm_layers_2
+        for i, (attn_layer, norm_layer_1, ffn_layer, norm_layer_2) in enumerate(
+            zip(
+                self.attn_layers,
+                self.norm_layers_1,
+                self.ffn_layers,
+                self.norm_layers_2,
+            )
         ):
             if self.cond_layer is not None and g is not None and i == self.cond_layer_idx:
                 x = (x + self.cond_layer(g)) * x_mask
