@@ -14,7 +14,16 @@ from torch.nn import functional as F
 
 from .commons import slice_segments
 from .dataset import Batch
-from .losses import discriminator_loss, feature_loss, generator_loss, kl_loss
+from .losses import (
+    autocorr_periodicity_loss,
+    complex_stft_loss,
+    discriminator_loss,
+    extract_yin_f0,
+    feature_loss,
+    generator_loss,
+    kl_loss,
+    multi_scale_mel_loss,
+)
 from .mel_processing import mel_spectrogram_torch, spec_to_mel_torch
 from .models import (
     DurationDiscriminator,
@@ -111,6 +120,17 @@ class VitsModel(L.LightningModule):
         mas_noise_scale_initial: float = 0.01,
         noise_scale_delta: float = 2e-6,
         use_spk_conditioned_encoder: bool = False,
+        use_prosody_aux: bool = False,
+        c_f0: float = 1.0,
+        c_energy: float = 0.5,
+        use_multiscale_mel: bool = False,
+        use_phase_loss: bool = False,
+        c_phase: float = 5.0,
+        use_pitch_loss: bool = False,
+        c_pitch: float = 2.0,
+        use_ema: bool = False,
+        ema_decay: float = 0.999,
+        freeze_encoders: bool = False,
         segment_size: int = 8192,
         # Multi-Resolution STFT Discriminator (UnivNet/Vocos-style). Training-
         # only: sharpens spectral detail the period discriminators miss, at
@@ -245,6 +265,7 @@ class VitsModel(L.LightningModule):
             mas_noise_scale_initial=self.hparams.mas_noise_scale_initial,
             noise_scale_delta=self.hparams.noise_scale_delta,
             use_spk_conditioned_encoder=self.hparams.use_spk_conditioned_encoder,
+            use_prosody_aux=self.hparams.use_prosody_aux,
         )
         self.model_dur_disc: Optional[DurationDiscriminator] = None
         if self.hparams.use_dur_disc:
@@ -270,6 +291,15 @@ class VitsModel(L.LightningModule):
         self._mos_predictor: Optional[MosPredictor] = None
         if mos_metric and (mos_metric.lower() != "none"):
             self._mos_predictor = MosPredictor(mos_metric.lower())
+
+        self._ema_state: dict[str, torch.Tensor] = {}
+        self._ema_updates: int = 0
+        self._ema_backup: dict[str, torch.Tensor] = {}
+
+        if self.hparams.freeze_encoders:
+            self.model_g.enc_p.requires_grad_(False)
+            self.model_g.enc_q.requires_grad_(False)
+            _LOGGER.info("Frozen enc_p and enc_q for fine-tuning (AdaptVITS)")
 
     def forward(self, text, text_lengths, scales, sid=None):
         noise_scale = scales[0]
@@ -305,8 +335,11 @@ class VitsModel(L.LightningModule):
             _x_mask,
             z_mask,
             (_z, z_p, m_p, logs_p, _m_q, logs_q),
-            dur_info,
+            aux,
         ) = self.model_g(x, x_lengths, spec, spec_lengths, speaker_ids)
+
+        dur_info = aux.get("dur_info")
+        prosody_info = aux.get("prosody")
 
         # Mel/STFT must run in fp32: cuFFT does not support bf16, and a stable
         # mel L1 wants full precision anyway. Disable autocast and cast the
@@ -354,7 +387,19 @@ class VitsModel(L.LightningModule):
 
         with autocast(self.device.type, enabled=False):
             # Generator loss
-            mel_l1 = F.l1_loss(y_mel, y_hat_mel)
+            y_wav = y.squeeze(1).float()
+            y_hat_wav = y_hat.squeeze(1).float()
+            if self.hparams.use_multiscale_mel:
+                mel_l1 = multi_scale_mel_loss(
+                    y_wav,
+                    y_hat_wav,
+                    self.hparams.sample_rate,
+                    self.hparams.mel_fmin,
+                    self.hparams.mel_fmax,
+                )
+            else:
+                mel_l1 = F.l1_loss(y_mel, y_hat_mel)
+
             kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask)
 
             loss_dur = torch.sum(l_length.float())
@@ -377,6 +422,89 @@ class VitsModel(L.LightningModule):
                     torch.sum(((1.0 - y_dur_g.float()) ** 2) * dur_mask) / dur_mask_sum
                 )
                 loss_gen_all = loss_gen_all + loss_dur_gen
+
+            loss_phase = y.new_zeros(())
+            if self.hparams.use_phase_loss:
+                loss_phase = complex_stft_loss(y_wav, y_hat_wav) * self.hparams.c_phase
+                loss_gen_all = loss_gen_all + loss_phase
+
+            loss_pitch = y.new_zeros(())
+            if self.hparams.use_pitch_loss:
+                loss_pitch = (
+                    autocorr_periodicity_loss(
+                        y_wav,
+                        y_hat_wav,
+                        self.hparams.sample_rate,
+                        win_size=self.hparams.win_length,
+                        hop_length=self.hparams.hop_length,
+                    )
+                    * self.hparams.c_pitch
+                )
+                loss_gen_all = loss_gen_all + loss_pitch
+
+            loss_f0 = y.new_zeros(())
+            loss_energy = y.new_zeros(())
+            if prosody_info is not None:
+                prosody_pred, attn_p, w_p, x_mask_p = prosody_info
+                attn_2d = attn_p.squeeze(1).float()  # [B, T_spec, T_text]
+                dur_mask_p = ((w_p > 0) & (x_mask_p > 0)).float()
+                dur_denom = dur_mask_p.sum().clamp_min(1.0)
+
+                frame_energy = torch.log(
+                    spec.float().pow(2).sum(dim=1).clamp_min(1e-8).sqrt()
+                )
+                phoneme_energy = torch.bmm(
+                    frame_energy.unsqueeze(1), attn_2d
+                ) / w_p.float().clamp_min(1.0)
+                pred_energy = prosody_pred[:, 2:3, :].float()
+                loss_energy = (
+                    torch.sum(
+                        F.smooth_l1_loss(pred_energy, phoneme_energy, reduction="none")
+                        * dur_mask_p
+                    )
+                    / dur_denom
+                )
+
+                frame_log_f0, frame_voiced = extract_yin_f0(
+                    y_full := batch.audios,
+                    self.hparams.sample_rate,
+                    target_frames=spec.size(2),
+                    win_size=self.hparams.win_length,
+                    hop_length=self.hparams.hop_length,
+                )
+                del y_full
+                voiced_attn = attn_2d * frame_voiced.unsqueeze(-1)
+                voiced_dur = voiced_attn.sum(dim=1, keepdim=True)
+                phoneme_f0 = torch.bmm(
+                    frame_log_f0.unsqueeze(1), voiced_attn
+                ) / voiced_dur.clamp_min(1.0)
+                phoneme_voiced_target = ((voiced_dur > 0) & (x_mask_p > 0)).float()
+                voiced_denom = phoneme_voiced_target.sum().clamp_min(1.0)
+
+                pred_f0 = prosody_pred[:, 0:1, :].float()
+                pred_voiced_logit = prosody_pred[:, 1:2, :].float()
+                loss_f0_val = (
+                    torch.sum(
+                        F.smooth_l1_loss(pred_f0, phoneme_f0, reduction="none")
+                        * phoneme_voiced_target
+                    )
+                    / voiced_denom
+                )
+                loss_voiced = (
+                    torch.sum(
+                        F.binary_cross_entropy_with_logits(
+                            pred_voiced_logit, phoneme_voiced_target, reduction="none"
+                        )
+                        * x_mask_p.float()
+                    )
+                    / x_mask_p.float().sum().clamp_min(1.0)
+                )
+                loss_f0 = loss_f0_val + 0.5 * loss_voiced
+                loss_gen_all = (
+                    loss_gen_all
+                    + loss_f0 * self.hparams.c_f0
+                    + loss_energy * self.hparams.c_energy
+                )
 
             # Multi-resolution STFT discriminator (adversarial + feature match)
             loss_mrd_gen = y.new_zeros(())
@@ -441,6 +569,13 @@ class VitsModel(L.LightningModule):
         if self.model_dur_disc is not None:
             metrics["dur_gen"] = loss_dur_gen.detach()
             metrics["dur_disc"] = loss_dur_disc.detach()
+        if self.hparams.use_phase_loss:
+            metrics["phase"] = loss_phase.detach()
+        if self.hparams.use_pitch_loss:
+            metrics["pitch"] = loss_pitch.detach()
+        if prosody_info is not None:
+            metrics["f0"] = loss_f0.detach()
+            metrics["energy"] = loss_energy.detach()
 
         return loss_gen_all, loss_disc_all, metrics
 
@@ -476,6 +611,8 @@ class VitsModel(L.LightningModule):
         self.manual_backward(loss_g)
         opt_g.step()
 
+        self._update_ema()
+
         self.log("loss_d", loss_d, batch_size=self.batch_size)
         opt_d.zero_grad()
         self.manual_backward(loss_d)
@@ -490,6 +627,7 @@ class VitsModel(L.LightningModule):
 
     def on_train_start(self) -> None:
         self._reassert_scheduler_gammas()
+        self._init_ema()
 
         # Never let a diagnostic take down a run that was about to start.
         try:
@@ -851,6 +989,7 @@ class VitsModel(L.LightningModule):
         if self.model_dur_disc is not None:
             disc_params += list(self.model_dur_disc.parameters())
 
+        gen_params = [p for p in self.model_g.parameters() if p.requires_grad]
         optimizers = [
             torch.optim.AdamW(
                 self.model_g.parameters(),
@@ -911,7 +1050,13 @@ class VitsModel(L.LightningModule):
     def _warmstart_from_ckpt(self, ckpt_path: str):
         """Copy all matching-shape params from a checkpoint (non-strict)."""
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
-        old_sd = ckpt["state_dict"]
+        old_sd = dict(ckpt["state_dict"])
+        ema_sd = ckpt.get("ema_state_dict")
+        if ema_sd:
+            for k, v in ema_sd.items():
+                full_key = k if k.startswith("model_g.") else f"model_g.{k}"
+                if full_key in old_sd:
+                    old_sd[full_key] = v
         new_sd = self.state_dict()
 
         copied, skipped = 0, 0
@@ -975,3 +1120,74 @@ class VitsModel(L.LightningModule):
         if self._warmstart_ckpt is not None:
             self._warmstart_from_ckpt(self._warmstart_ckpt)
             self._warmstart_ckpt = None
+
+    @torch.no_grad()
+    def _init_ema(self) -> None:
+        if not self.hparams.use_ema:
+            return
+        if not self._ema_state:
+            self._ema_state = {
+                k: v.detach().clone().float() if v.is_floating_point() else v.detach().clone()
+                for k, v in self.model_g.state_dict().items()
+            }
+            self._ema_updates = 0
+        else:
+            self._ema_state = {
+                k: v.to(self.device) for k, v in self._ema_state.items()
+            }
+
+    @torch.no_grad()
+    def _update_ema(self) -> None:
+        if not self.hparams.use_ema:
+            return
+        if not self._ema_state:
+            self._init_ema()
+            return
+        self._ema_updates += 1
+        decay = min(
+            self.hparams.ema_decay,
+            (1.0 + self._ema_updates) / (10.0 + self._ema_updates),
+        )
+        for k, v in self.model_g.state_dict().items():
+            ema_v = self._ema_state.get(k)
+            if ema_v is None:
+                continue
+            if ema_v.device != v.device:
+                ema_v = ema_v.to(v.device)
+                self._ema_state[k] = ema_v
+            if v.is_floating_point():
+                ema_v.mul_(decay).add_(v.detach().float(), alpha=1.0 - decay)
+            else:
+                ema_v.copy_(v.detach())
+
+    def load_ema_into_generator(self) -> bool:
+        if not self._ema_state:
+            return False
+        self.model_g.load_state_dict(self._ema_state, strict=False)
+        return True
+
+    def on_validation_epoch_start(self) -> None:
+        if (not self.hparams.use_ema) or (not self._ema_state):
+            return
+        self._ema_backup = {
+            k: v.detach().clone() for k, v in self.model_g.state_dict().items()
+        }
+        self.model_g.load_state_dict(self._ema_state, strict=False)
+
+    def on_validation_end(self) -> None:
+        if self._ema_backup:
+            self.model_g.load_state_dict(self._ema_backup, strict=False)
+            self._ema_backup.clear()
+
+    def on_save_checkpoint(self, checkpoint: dict) -> None:
+        if self._ema_state:
+            checkpoint["ema_state_dict"] = {
+                k: v.cpu() for k, v in self._ema_state.items()
+            }
+            checkpoint["ema_updates"] = self._ema_updates
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        ema_sd = checkpoint.get("ema_state_dict")
+        if ema_sd:
+            self._ema_state = {k: v.clone() for k, v in ema_sd.items()}
+            self._ema_updates = int(checkpoint.get("ema_updates", 0))

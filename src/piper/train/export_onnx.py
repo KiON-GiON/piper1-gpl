@@ -46,6 +46,8 @@ def main() -> None:
 
     # pylint: disable=no-value-for-parameter
     model = VitsModel.load_from_checkpoint(checkpoint_path, map_location="cpu")
+    if model.load_ema_into_generator():
+        _LOGGER.info("Using EMA generator weights for ONNX export")
     model_g = model.model_g
 
     # Inference only

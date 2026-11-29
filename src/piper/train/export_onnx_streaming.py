@@ -53,9 +53,7 @@ class VitsEncoder(nn.Module):
             g = None
 
         x_enc, m_p, logs_p, x_mask = gen.enc_p(x, x_lengths, g=g)
-
-        if gen.use_sdp:
-            logw = gen.predict_logw(x_enc, x_mask, g=g, noise_scale_w=noise_scale_w)
+        logw = gen.predict_logw(x_enc, x_mask, g=g, noise_scale_w=noise_scale_w)
 
         w = torch.exp(logw) * x_mask * length_scale
         w_ceil = torch.ceil(w)
@@ -125,6 +123,8 @@ def main() -> None:
     model = VitsModel.load_from_checkpoint(
         checkpoint_path, map_location="cpu", weights_only=False
     )
+    if model.load_ema_into_generator():
+        _LOGGER.info("Using EMA generator weights for streaming ONNX export")
     model_g = model.model_g
     model_g.eval()
 

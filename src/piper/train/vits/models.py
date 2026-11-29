@@ -684,6 +684,47 @@ class DurationDiscriminator(nn.Module):
         )
 
 
+class ProsodyPredictor(nn.Module):
+    """Training-only phoneme F0/voiced/energy head over TextEncoder outputs."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        filter_channels: int,
+        kernel_size: int,
+        p_dropout: float,
+        out_channels: int = 3,
+        gin_channels: int = 0,
+    ):
+        super().__init__()
+        self.drop = nn.Dropout(p_dropout)
+        self.conv_1 = nn.Conv1d(
+            in_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.norm_1 = modules.LayerNorm(filter_channels)
+        self.conv_2 = nn.Conv1d(
+            filter_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.norm_2 = modules.LayerNorm(filter_channels)
+        self.proj = nn.Conv1d(filter_channels, out_channels, 1)
+        self.cond = (
+            nn.Conv1d(gin_channels, in_channels, 1) if gin_channels != 0 else None
+        )
+
+    def forward(self, x, x_mask, g=None):
+        if g is not None and self.cond is not None:
+            x = x + self.cond(torch.detach(g))
+        x = self.conv_1(x * x_mask)
+        x = torch.relu(x)
+        x = self.norm_1(x)
+        x = self.drop(x)
+        x = self.conv_2(x * x_mask)
+        x = torch.relu(x)
+        x = self.norm_2(x)
+        x = self.drop(x)
+        return self.proj(x * x_mask) * x_mask
+
+
 class SynthesizerTrn(nn.Module):
     """
     Synthesizer for Training
@@ -716,6 +757,7 @@ class SynthesizerTrn(nn.Module):
         mas_noise_scale_initial: float = 0.01,
         noise_scale_delta: float = 2e-6,
         use_spk_conditioned_encoder: bool = False,
+        use_prosody_aux: bool = False,
     ):
 
         super().__init__()
@@ -799,6 +841,12 @@ class SynthesizerTrn(nn.Module):
                 hidden_channels, 256, 3, 0.5, gin_channels=gin_channels
             )
 
+        self.prosody_head: typing.Optional[ProsodyPredictor] = None
+        if use_prosody_aux:
+            self.prosody_head = ProsodyPredictor(
+                hidden_channels, 256, 3, 0.1, out_channels=3, gin_channels=gin_channels
+            )
+
         if n_speakers > 1:
             self.emb_g = nn.Embedding(n_speakers, gin_channels)
 
@@ -856,7 +904,7 @@ class SynthesizerTrn(nn.Module):
             logw = self.dp(x, x_mask, g=g)
             l_length = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(x_mask)
 
-        dur_info = None
+        aux: dict[str, typing.Any] = {}
         if self.det_dp is not None:
             logw_real = torch.log(w + 1e-6) * x_mask
             logw_det = self.det_dp(x, x_mask, g=g)
@@ -864,7 +912,15 @@ class SynthesizerTrn(nn.Module):
                 x_mask
             )
             l_length = l_length + l_length_det
-            dur_info = (x, x_mask, g, logw_real, logw_det)
+            aux["dur_info"] = (x, x_mask, g, logw_real, logw_det)
+
+        if self.prosody_head is not None:
+            aux["prosody"] = (
+                self.prosody_head(x, x_mask, g=g),
+                attn,
+                w,
+                x_mask,
+            )
 
         # expand prior
         m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(1, 2)
@@ -882,7 +938,7 @@ class SynthesizerTrn(nn.Module):
             x_mask,
             y_mask,
             (z, z_p, m_p, logs_p, m_q, logs_q),
-            dur_info,
+            aux,
         )
 
     def predict_logw(self, x, x_mask, g=None, noise_scale_w=0.8):
