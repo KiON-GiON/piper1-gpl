@@ -921,8 +921,7 @@ class SynthesizerTrn(nn.Module):
             g = None
 
         x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, g=g)
-        if self.use_sdp:
-            logw = self.predict_logw(x, x_mask, g=g, noise_scale_w=noise_scale_w)
+        logw = self.predict_logw(x, x_mask, g=g, noise_scale_w=noise_scale_w)
 
         w = torch.exp(logw) * x_mask * length_scale
         w_ceil = torch.ceil(w)
