@@ -1,9 +1,11 @@
 import math
 
 import torch
+from librosa.filters import mel as librosa_mel_fn
 from torch.nn import functional as F
 
-from .mel_processing import mel_spectrogram_torch
+_MEL_BASIS_CACHE: dict[tuple, torch.Tensor] = {}
+_HANN_WINDOW_CACHE: dict[tuple, torch.Tensor] = {}
 
 _MULTI_SCALE_MEL_CONFIGS = (
     (256, 64, 256, 40),
@@ -77,6 +79,50 @@ def kl_loss(z_p, logs_q, m_p, logs_p, z_mask):
     return l_kl
 
 
+def _mel_spectrogram_fp32(
+    y: torch.Tensor,
+    n_fft: int,
+    num_mels: int,
+    sampling_rate: int,
+    hop_size: int,
+    win_size: int,
+    fmin: float,
+    fmax,
+) -> torch.Tensor:
+    mel_key = (n_fft, num_mels, sampling_rate, fmin, fmax, y.device)
+    mel_mat = _MEL_BASIS_CACHE.get(mel_key)
+    if mel_mat is None:
+        mel_np = librosa_mel_fn(
+            sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax
+        )
+        mel_mat = torch.from_numpy(mel_np).to(device=y.device, dtype=torch.float32)
+        _MEL_BASIS_CACHE[mel_key] = mel_mat
+
+    win_key = (win_size, y.device)
+    window = _HANN_WINDOW_CACHE.get(win_key)
+    if window is None:
+        window = torch.hann_window(win_size, device=y.device, dtype=torch.float32)
+        _HANN_WINDOW_CACHE[win_key] = window
+
+    pad = (n_fft - hop_size) // 2
+    y_padded = F.pad(y.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
+    stft = torch.stft(
+        y_padded,
+        n_fft=n_fft,
+        hop_length=hop_size,
+        win_length=win_size,
+        window=window,
+        center=False,
+        pad_mode="reflect",
+        normalized=False,
+        onesided=True,
+        return_complex=True,
+    )
+    spec = torch.sqrt(stft.real.pow(2) + stft.imag.pow(2) + 1e-6)
+    mel = torch.matmul(mel_mat, spec)
+    return torch.log(torch.clamp(mel, min=1e-5))
+
+
 def multi_scale_mel_loss(
     y_wav: torch.Tensor,
     y_hat_wav: torch.Tensor,
@@ -91,10 +137,10 @@ def multi_scale_mel_loss(
     for n_fft, hop, win, n_mels in _MULTI_SCALE_MEL_CONFIGS:
         if y_wav.size(-1) < n_fft:
             continue
-        mel_r = mel_spectrogram_torch(
+        mel_r = _mel_spectrogram_fp32(
             y_wav, n_fft, n_mels, sample_rate, hop, win, mel_fmin, mel_fmax
         )
-        mel_g = mel_spectrogram_torch(
+        mel_g = _mel_spectrogram_fp32(
             y_hat_wav, n_fft, n_mels, sample_rate, hop, win, mel_fmin, mel_fmax
         )
         total = total + F.l1_loss(mel_r, mel_g)
