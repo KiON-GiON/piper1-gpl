@@ -121,7 +121,7 @@ class VitsModel(L.LightningModule):
         noise_scale_delta: float = 2e-6,
         use_spk_conditioned_encoder: bool = False,
         use_prosody_aux: bool = False,
-        c_f0: float = 1.0,
+        c_f0: float = 1.0
         c_energy: float = 0.5,
         use_multiscale_mel: bool = False,
         use_phase_loss: bool = False,
@@ -495,9 +495,9 @@ class VitsModel(L.LightningModule):
                         F.binary_cross_entropy_with_logits(
                             pred_voiced_logit, phoneme_voiced_target, reduction="none"
                         )
-                        * x_mask_p.float()
+                        * dur_mask_p
                     )
-                    / x_mask_p.float().sum().clamp_min(1.0)
+                    / dur_denom
                 )
                 loss_f0 = loss_f0_val + 0.5 * loss_voiced
                 loss_gen_all = (
