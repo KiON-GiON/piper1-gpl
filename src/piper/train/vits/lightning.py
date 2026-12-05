@@ -121,7 +121,7 @@ class VitsModel(L.LightningModule):
         noise_scale_delta: float = 2e-6,
         use_spk_conditioned_encoder: bool = False,
         use_prosody_aux: bool = False,
-        c_f0: float = 1.0
+        c_f0: float = 1.0,
         c_energy: float = 0.5,
         use_multiscale_mel: bool = False,
         use_phase_loss: bool = False,
