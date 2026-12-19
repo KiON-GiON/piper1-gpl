@@ -569,7 +569,8 @@ class VitsDataModule(L.LightningDataModule):
         num_test = min(self.num_test_examples, max(0, n - valid_set_size - 1))
         train_set_size = n - valid_set_size - num_test
         self.train_dataset, self.test_dataset, self.val_dataset = random_split(
-            full_dataset, [train_set_size, num_test, valid_set_size]
+            full_dataset, [train_set_size, num_test, valid_set_size],
+            generator=torch.Generator().manual_seed(42),
         )
 
     def _make_dataloader(
