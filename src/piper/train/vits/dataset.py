@@ -622,19 +622,16 @@ class VitsDataModule(L.LightningDataModule):
                 "Length bucketing enabled (window %s batches)",
                 self.bucket_multiplier,
             )
+            self._train_batch_sampler = LengthBucketSampler(
+                utterances,
+                batch_size=self.batch_size,
+                drop_last=drop_last,
+                bucket_multiplier=self.bucket_multiplier,
+            )
             return self._make_dataloader(
                 self.train_dataset,
-                batch_sampler=LengthBucketSampler(
-                    utterances,
-                    batch_size=self.batch_size,
-                    drop_last=drop_last,
-                    bucket_multiplier=self.bucket_multiplier,
-                ),
+                batch_sampler=self._train_batch_sampler,
             )
-
-        return self._make_dataloader(
-            self.train_dataset, shuffle=True, drop_last=drop_last
-        )
 
     def test_dataloader(self):
         return self._make_dataloader(self.test_dataset)

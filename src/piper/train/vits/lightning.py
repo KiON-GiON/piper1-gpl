@@ -733,6 +733,12 @@ class VitsModel(L.LightningModule):
                 passes,
             )
 
+    def on_train_epoch_start(self) -> None:
+        dm = getattr(self.trainer, "datamodule", None)
+        bs = getattr(dm, "_train_batch_sampler", None)
+        if bs is not None and hasattr(bs, "set_epoch"):
+            bs.set_epoch(self.current_epoch)
+
     def on_train_epoch_end(self) -> None:
         # Step the LR schedulers ourselves. automatic_optimization is False,
         # and under manual optimization Lightning never touches the
@@ -992,7 +998,7 @@ class VitsModel(L.LightningModule):
         gen_params = [p for p in self.model_g.parameters() if p.requires_grad]
         optimizers = [
             torch.optim.AdamW(
-                self.model_g.parameters(),
+                gen_params,
                 lr=self.hparams.learning_rate,
                 betas=self.hparams.betas,
                 eps=self.hparams.eps,
