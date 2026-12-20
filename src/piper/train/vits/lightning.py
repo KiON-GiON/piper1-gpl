@@ -299,6 +299,7 @@ class VitsModel(L.LightningModule):
         if self.hparams.freeze_encoders:
             self.model_g.enc_p.requires_grad_(False)
             self.model_g.enc_q.requires_grad_(False)
+            self.model_g.emb_g.requires_grad_(False)
             _LOGGER.info("Frozen enc_p and enc_q for fine-tuning (AdaptVITS)")
 
     def forward(self, text, text_lengths, scales, sid=None):
