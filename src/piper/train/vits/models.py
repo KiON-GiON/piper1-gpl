@@ -381,6 +381,190 @@ class Generator(torch.nn.Module):
             l.remove_weight_norm()
 
 
+class OnnxFriendlySTFT(nn.Module):
+    def __init__(self, filter_length: int = 16, hop_length: int = 4, win_length: int = 16):
+        super().__init__()
+        self.filter_length = filter_length
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.pad = filter_length // 2
+        cutoff = filter_length // 2 + 1
+
+        window = torch.hann_window(win_length, periodic=True, dtype=torch.float32)
+        if win_length < filter_length:
+            pad_l = (filter_length - win_length) // 2
+            pad_r = filter_length - win_length - pad_l
+            window = F.pad(window, (pad_l, pad_r))
+
+        n = torch.arange(filter_length, dtype=torch.float32)
+        k = torch.arange(cutoff, dtype=torch.float32).unsqueeze(1)
+        angles = 2.0 * math.pi * k * n.unsqueeze(0) / float(filter_length)
+
+        scale = torch.full((cutoff, 1), 2.0 / filter_length, dtype=torch.float32)
+        scale[0, 0] = 1.0 / filter_length
+        if filter_length % 2 == 0:
+            scale[-1, 0] = 1.0 / filter_length
+
+        real_basis = scale * torch.cos(angles) * window.unsqueeze(0)
+        imag_basis = -scale * torch.sin(angles) * window.unsqueeze(0)
+        inverse_basis = torch.cat([real_basis, imag_basis], dim=0).unsqueeze(1)  # [2F, 1, N]
+
+        self.register_buffer("inverse_basis", inverse_basis)
+        self.register_buffer("win_sq", window.pow(2).view(1, 1, filter_length))
+
+    def inverse(self, magnitude: torch.Tensor, phase: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=magnitude.device.type, enabled=False):
+            mag = magnitude.float()
+            ph = phase.float()
+            ri = torch.cat([mag * torch.cos(ph), mag * torch.sin(ph)], dim=1)  # [B, 2F, T]
+            basis = self.inverse_basis.float()
+            win_sq = self.win_sq.float()
+
+            out = F.conv_transpose1d(ri, basis, stride=self.hop_length)
+            env = F.conv_transpose1d(
+                torch.ones_like(ri[:1, :1, :]), win_sq, stride=self.hop_length
+            )
+            if self.pad > 0:
+                out = out[:, :, self.pad : -self.pad]
+                env = env[:, :, self.pad : -self.pad]
+            return out / env.clamp_min(1e-11)
+
+
+def _safe_remove_weight_norm(module: nn.Module) -> None:
+    try:
+        remove_weight_norm(module)
+    except ValueError:
+        pass
+
+
+class Multistream_iSTFT_Generator(nn.Module):
+    def __init__(
+        self,
+        initial_channel: int,
+        resblock: typing.Optional[str],
+        resblock_kernel_sizes: typing.Tuple[int, ...],
+        resblock_dilation_sizes: typing.Tuple[typing.Tuple[int, ...], ...],
+        upsample_rates: typing.Tuple[int, ...],
+        upsample_initial_channel: int,
+        upsample_kernel_sizes: typing.Tuple[int, ...],
+        gen_istft_n_fft: int = 16,
+        gen_istft_hop_size: int = 4,
+        subbands: int = 4,
+        gin_channels: int = 0,
+    ):
+        super().__init__()
+        self.LRELU_SLOPE = 0.1
+        self.subbands = subbands
+        self.post_n_fft = gen_istft_n_fft
+        self.gen_istft_n_fft = gen_istft_n_fft
+        self.gen_istft_hop_size = gen_istft_hop_size
+        self.num_kernels = len(resblock_kernel_sizes)
+        self.num_upsamples = len(upsample_rates)
+
+        self.conv_pre = weight_norm(
+            Conv1d(initial_channel, upsample_initial_channel, 7, 1, padding=3)
+        )
+        resblock_module = modules.ResBlock1 if resblock == "1" else modules.ResBlock2
+
+        self.ups = nn.ModuleList()
+        for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
+            self.ups.append(
+                weight_norm(
+                    ConvTranspose1d(
+                        upsample_initial_channel // (2**i),
+                        upsample_initial_channel // (2 ** (i + 1)),
+                        k,
+                        u,
+                        padding=(k - u) // 2,
+                    )
+                )
+            )
+
+        self.resblocks = nn.ModuleList()
+        ch = upsample_initial_channel
+        for i in range(len(self.ups)):
+            ch = upsample_initial_channel // (2 ** (i + 1))
+            for k, d in zip(resblock_kernel_sizes, resblock_dilation_sizes):
+                self.resblocks.append(resblock_module(ch, k, d))
+
+        self.ups.apply(init_weights)
+        self.reflection_pad = nn.ReflectionPad1d((1, 0))
+        self.subband_conv_post = weight_norm(
+            Conv1d(ch, self.subbands * (self.post_n_fft + 2), 7, 1, padding=3)
+        )
+        self.subband_conv_post.apply(init_weights)
+
+        updown_filter = torch.zeros((self.subbands, self.subbands, self.subbands)).float()
+        for k in range(self.subbands):
+            updown_filter[k, k, 0] = 1.0
+        self.register_buffer("updown_filter", updown_filter)
+
+        self.multistream_conv_post = weight_norm(
+            Conv1d(
+                self.subbands,
+                1,
+                kernel_size=63,
+                bias=False,
+                padding=get_padding(63, 1),
+            )
+        )
+        self.multistream_conv_post.apply(init_weights)
+
+        self.stft = OnnxFriendlySTFT(
+            filter_length=self.gen_istft_n_fft,
+            hop_length=self.gen_istft_hop_size,
+            win_length=self.gen_istft_n_fft,
+        )
+
+        if gin_channels != 0:
+            self.cond = nn.Conv1d(gin_channels, upsample_initial_channel, 1)
+
+    def forward(self, x, g=None):
+        bsz = x.size(0)
+        x = self.conv_pre(x)
+        if g is not None and hasattr(self, "cond"):
+            x = x + self.cond(g)
+
+        for i, up in enumerate(self.ups):
+            x = F.leaky_relu(x, self.LRELU_SLOPE)
+            x = up(x)
+            xs = self.resblocks[i * self.num_kernels](x)
+            for j in range(1, self.num_kernels):
+                xs = xs + self.resblocks[i * self.num_kernels + j](x)
+            x = xs / self.num_kernels
+
+        x = F.leaky_relu(x)
+        x = self.reflection_pad(x)
+        x = self.subband_conv_post(x)
+
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            n_freq = self.post_n_fft // 2 + 1
+            x = x.reshape(bsz, self.subbands, self.post_n_fft + 2, -1)
+            spec = torch.exp(x[:, :, :n_freq, :].clamp(min=-10.0, max=6.0))
+            phase = math.pi * torch.sin(x[:, :, n_freq:, :])
+
+            spec_flat = spec.reshape(bsz * self.subbands, n_freq, -1)
+            phase_flat = phase.reshape(bsz * self.subbands, n_freq, -1)
+            y_mb_hat = self.stft.inverse(spec_flat, phase_flat)  # [B*S, 1, L_sub]
+            y_mb_hat = y_mb_hat.reshape(bsz, self.subbands, -1)  # [B, S, L_sub]
+
+            filt = self.updown_filter.to(device=x.device, dtype=torch.float32) * self.subbands
+            y_mb_hat = F.conv_transpose1d(y_mb_hat, filt, stride=self.subbands)
+            y_g_hat = self.multistream_conv_post(y_mb_hat)
+
+        return y_g_hat
+
+    def remove_weight_norm(self):
+        _safe_remove_weight_norm(self.conv_pre)
+        for l in self.ups:
+            _safe_remove_weight_norm(l)
+        for l in self.resblocks:
+            l.remove_weight_norm()
+        _safe_remove_weight_norm(self.subband_conv_post)
+        _safe_remove_weight_norm(self.multistream_conv_post)
+
+
 class DiscriminatorP(torch.nn.Module):
     def __init__(
         self,
@@ -565,7 +749,7 @@ class DiscriminatorR(torch.nn.Module):
             center=False,
             return_complex=True,
         )
-        return torch.abs(spec).unsqueeze(1)  # [B, 1, F, frames]
+        return torch.sqrt(spec.real.pow(2) + spec.imag.pow(2) + 1e-6).unsqueeze(1)
 
     def forward(self, x):
         fmap = []
@@ -758,6 +942,10 @@ class SynthesizerTrn(nn.Module):
         noise_scale_delta: float = 2e-6,
         use_spk_conditioned_encoder: bool = False,
         use_prosody_aux: bool = False,
+        ms_istft_vits: bool = False,
+    subbands: int = 4,
+        gen_istft_n_fft: int = 16,
+        gen_istft_hop_size: int = 4,
     ):
 
         super().__init__()
@@ -798,16 +986,33 @@ class SynthesizerTrn(nn.Module):
             p_dropout,
             gin_channels=enc_gin_channels,
         )
-        self.dec = Generator(
-            inter_channels,
-            resblock,
-            resblock_kernel_sizes,
-            resblock_dilation_sizes,
-            upsample_rates,
-            upsample_initial_channel,
-            upsample_kernel_sizes,
-            gin_channels=gin_channels,
-        )
+
+        self.ms_istft_vits = ms_istft_vits
+        if ms_istft_vits:
+            self.dec = Multistream_iSTFT_Generator(
+                inter_channels,
+                resblock,
+                resblock_kernel_sizes,
+                resblock_dilation_sizes,
+                upsample_rates,
+                upsample_initial_channel,
+                upsample_kernel_sizes,
+                gen_istft_n_fft=gen_istft_n_fft,
+                gen_istft_hop_size=gen_istft_hop_size,
+                subbands=subbands,
+                gin_channels=gin_channels,
+            )
+        else:
+            self.dec = Generator(
+                inter_channels,
+                resblock,
+                resblock_kernel_sizes,
+                resblock_dilation_sizes,
+                upsample_rates,
+                upsample_initial_channel,
+                upsample_kernel_sizes,
+                gin_channels=gin_channels,
+            )
         self.enc_q = PosteriorEncoder(
             spec_channels,
             inter_channels,
@@ -860,71 +1065,72 @@ class SynthesizerTrn(nn.Module):
             g = None
 
         x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, g=g)
-        z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
-        z_p = self.flow(z, y_mask, g=g)
 
-        with torch.no_grad():
-            # negative cross-entropy
-            s_p_sq_r = torch.exp(-2 * logs_p)  # [b, d, t]
-            neg_cent1 = torch.sum(
-                -0.5 * math.log(2 * math.pi) - logs_p, [1], keepdim=True
-            )  # [b, 1, t_s]
-            neg_cent2 = torch.matmul(
-                -0.5 * (z_p**2).transpose(1, 2), s_p_sq_r
-            )  # [b, t_t, d] x [b, d, t_s] = [b, t_t, t_s]
-            neg_cent3 = torch.matmul(
-                z_p.transpose(1, 2), (m_p * s_p_sq_r)
-            )  # [b, t_t, d] x [b, d, t_s] = [b, t_t, t_s]
-            neg_cent4 = torch.sum(
-                -0.5 * (m_p**2) * s_p_sq_r, [1], keepdim=True
-            )  # [b, 1, t_s]
-            neg_cent = neg_cent1 + neg_cent2 + neg_cent3 + neg_cent4
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x_f = x.float()
+            m_p_f = m_p.float()
+            logs_p_f = logs_p.float()
+            x_mask_f = x_mask.float()
+            y_f = y.float()
+            g_f = g.float() if g is not None else None
 
-            if self.use_noise_scaled_mas:
-                epsilon = (
-                    torch.std(neg_cent)
-                    * torch.randn_like(neg_cent)
-                    * self.current_mas_noise_scale
+            z, m_q, logs_q, y_mask = self.enc_q(y_f, y_lengths, g=g_f)
+            z_p = self.flow(z, y_mask, g=g_f)
+
+            with torch.no_grad():
+                s_p_sq_r = torch.exp(-2.0 * logs_p_f.clamp(min=-15.0, max=15.0))
+                neg_cent1 = torch.sum(
+                    -0.5 * math.log(2 * math.pi) - logs_p_f, [1], keepdim=True
                 )
-                neg_cent = neg_cent + epsilon
+                neg_cent2 = torch.matmul(-0.5 * (z_p**2).transpose(1, 2), s_p_sq_r)
+                neg_cent3 = torch.matmul(z_p.transpose(1, 2), (m_p_f * s_p_sq_r))
+                neg_cent4 = torch.sum(-0.5 * (m_p_f**2) * s_p_sq_r, [1], keepdim=True)
+                neg_cent = neg_cent1 + neg_cent2 + neg_cent3 + neg_cent4
 
-            attn_mask = torch.unsqueeze(x_mask, 2) * torch.unsqueeze(y_mask, -1)
-            attn = (
-                monotonic_align.maximum_path(neg_cent, attn_mask.squeeze(1))
-                .unsqueeze(1)
-                .detach()
-            )
+                if self.use_noise_scaled_mas:
+                    epsilon = (
+                        torch.std(neg_cent)
+                        * torch.randn_like(neg_cent)
+                        * self.current_mas_noise_scale
+                    )
+                    neg_cent = neg_cent + epsilon
 
-        w = attn.sum(2)
-        if self.use_sdp:
-            l_length_sdp = self.dp(x, x_mask, w, g=g)
-            l_length = l_length_sdp / torch.sum(x_mask)
-        else:
-            logw_ = torch.log(w + 1e-6) * x_mask
-            logw = self.dp(x, x_mask, g=g)
-            l_length = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(x_mask)
+                attn_mask = torch.unsqueeze(x_mask_f, 2) * torch.unsqueeze(y_mask, -1)
+                attn = (
+                    monotonic_align.maximum_path(neg_cent, attn_mask.squeeze(1))
+                    .unsqueeze(1)
+                    .detach()
+                )
 
-        aux: dict[str, typing.Any] = {}
-        if self.det_dp is not None:
-            logw_real = torch.log(w + 1e-6) * x_mask
-            logw_det = self.det_dp(x, x_mask, g=g)
-            l_length_det = torch.sum((logw_det - logw_real) ** 2, [1, 2]) / torch.sum(
-                x_mask
-            )
-            l_length = l_length + l_length_det
-            aux["dur_info"] = (x, x_mask, g, logw_real, logw_det)
+            w = attn.sum(2)
+            if self.use_sdp:
+                l_length_sdp = self.dp(x_f, x_mask_f, w, g=g_f)
+                l_length = l_length_sdp / torch.sum(x_mask_f)
+            else:
+                logw_ = torch.log(w + 1e-6) * x_mask_f
+                logw = self.dp(x_f, x_mask_f, g=g_f)
+                l_length = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(x_mask_f)
 
-        if self.prosody_head is not None:
-            aux["prosody"] = (
-                self.prosody_head(x, x_mask, g=g),
-                attn,
-                w,
-                x_mask,
-            )
+            aux: dict[str, typing.Any] = {}
+            if self.det_dp is not None:
+                logw_real = torch.log(w + 1e-6) * x_mask_f
+                logw_det = self.det_dp(x_f, x_mask_f, g=g_f)
+                l_length_det = torch.sum((logw_det - logw_real) ** 2, [1, 2]) / torch.sum(
+                    x_mask_f
+                )
+                l_length = l_length + l_length_det
+                aux["dur_info"] = (x_f, x_mask_f, g_f, logw_real, logw_det)
 
-        # expand prior
-        m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(1, 2)
-        logs_p = torch.matmul(attn.squeeze(1), logs_p.transpose(1, 2)).transpose(1, 2)
+            if self.prosody_head is not None:
+                aux["prosody"] = (
+                    self.prosody_head(x_f, x_mask_f, g=g_f),
+                    attn,
+                    w,
+                    x_mask_f,
+                )
+
+            m_p = torch.matmul(attn.squeeze(1), m_p_f.transpose(1, 2)).transpose(1, 2)
+            logs_p = torch.matmul(attn.squeeze(1), logs_p_f.transpose(1, 2)).transpose(1, 2)
 
         z_slice, ids_slice = commons.rand_slice_segments(
             z, y_lengths, self.segment_size
@@ -935,89 +1141,118 @@ class SynthesizerTrn(nn.Module):
             l_length,
             attn,
             ids_slice,
-            x_mask,
+            x_mask_f,
             y_mask,
             (z, z_p, m_p, logs_p, m_q, logs_q),
             aux,
         )
 
     def predict_logw(self, x, x_mask, g=None, noise_scale_w=0.8):
-        if self.use_sdp:
-            logw_sdp = self.dp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
-        else:
-            logw_sdp = self.dp(x, x_mask, g=g)
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                x_f = x.float()
+                x_mask_f = x_mask.float()
+                g_f = g.float() if g is not None else None
+                nw = (
+                    noise_scale_w.float()
+                    if isinstance(noise_scale_w, torch.Tensor)
+                    else float(noise_scale_w)
+                )
 
-        if self.det_dp is None:
-            return logw_sdp
+                if self.use_sdp:
+                    logw_sdp = self.dp(x_f, x_mask_f, g=g_f, reverse=True, noise_scale=nw)
+                else:
+                    logw_sdp = self.dp(x_f, x_mask_f, g=g_f)
 
-        logw_det = self.det_dp(x, x_mask, g=g)
-        if not self.use_sdp:
-            return logw_det
+                if self.det_dp is None:
+                    return logw_sdp
 
-        if self.sdp_ratio is None:
-            ratio = torch.clamp(noise_scale_w, 0.0, 1.0)
-        else:
-            ratio = self.sdp_ratio
-        return logw_sdp * ratio + logw_det * (1.0 - ratio)
+                logw_det = self.det_dp(x_f, x_mask_f, g=g_f)
+                if not self.use_sdp:
+                    return logw_det
 
-    def infer(
-        self,
-        x,
-        x_lengths,
-        sid=None,
-        noise_scale=0.667,
-        length_scale=1,
-        noise_scale_w=0.8,
-        max_len=None,
-    ):
-        if self.n_speakers > 1:
-            assert sid is not None, "Missing speaker id"
-            g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
-        else:
-            g = None
+                if self.sdp_ratio is None:
+                    if isinstance(nw, torch.Tensor):
+                        ratio = torch.clamp(nw, 0.0, 1.0)
+                    else:
+                        ratio = max(0.0, min(1.0, nw))
+                else:
+                    ratio = self.sdp_ratio
+                return logw_sdp * ratio + logw_det * (1.0 - ratio)
 
-        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, g=g)
-        logw = self.predict_logw(x, x_mask, g=g, noise_scale_w=noise_scale_w)
+        def infer(
+            self,
+            x,
+            x_lengths,
+            sid=None,
+            noise_scale=0.667,
+            length_scale=1,
+            noise_scale_w=0.8,
+            max_len=None,
+        ):
+            if self.n_speakers > 1:
+                assert sid is not None, "Missing speaker id"
+                g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
+            else:
+                g = None
 
-        w = torch.exp(logw) * x_mask * length_scale
-        w_ceil = torch.ceil(w)
-        y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()
-        y_mask = torch.unsqueeze(
-            commons.sequence_mask(y_lengths, y_lengths.max()), 1
-        ).type_as(x_mask)
-        attn_mask = torch.unsqueeze(x_mask, 2) * torch.unsqueeze(y_mask, -1)
-        attn = commons.generate_path(w_ceil, attn_mask)
+            x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, g=g)
 
-        m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(
-            1, 2
-        )  # [b, t', t], [b, t, d] -> [b, d, t']
-        logs_p = torch.matmul(attn.squeeze(1), logs_p.transpose(1, 2)).transpose(
-            1, 2
-        )  # [b, t', t], [b, t, d] -> [b, d, t']
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                x_f = x.float()
+                m_p_f = m_p.float()
+                logs_p_f = logs_p.float()
+                x_mask_f = x_mask.float()
+                g_f = g.float() if g is not None else None
+                ns = (
+                    noise_scale.float()
+                    if isinstance(noise_scale, torch.Tensor)
+                    else float(noise_scale)
+                )
+                ls = (
+                    length_scale.float()
+                    if isinstance(length_scale, torch.Tensor)
+                    else float(length_scale)
+                )
 
-        z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
-        z = self.flow(z_p, y_mask, g=g, reverse=True)
-        o = self.dec((z * y_mask)[:, :, :max_len], g=g)
+                logw = self.predict_logw(x_f, x_mask_f, g=g_f, noise_scale_w=noise_scale_w)
+                w = torch.exp(logw.clamp(min=-20.0, max=6.0)) * x_mask_f * ls
+                w_ceil = torch.ceil(w)
+                y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()
+                y_mask = torch.unsqueeze(
+                    commons.sequence_mask(y_lengths, y_lengths.max()), 1
+                ).type_as(x_mask_f)
+                attn_mask = torch.unsqueeze(x_mask_f, 2) * torch.unsqueeze(y_mask, -1)
+                attn = commons.generate_path(w_ceil, attn_mask)
 
-        return o, attn, y_mask, (z, z_p, m_p, logs_p)
+                m_p = torch.matmul(attn.squeeze(1), m_p_f.transpose(1, 2)).transpose(
+                    1, 2
+                )  # [b, t', t], [b, t, d] -> [b, d, t']
+                logs_p = torch.matmul(attn.squeeze(1), logs_p_f.transpose(1, 2)).transpose(
+                    1, 2
+                )  # [b, t', t], [b, t, d] -> [b, d, t']
 
-    def reconstruct(self, y, y_lengths, sid=None):
-        """Decode the posterior latent for a whole utterance (teacher forced).
+                z_p = (
+                    m_p
+                    + torch.randn_like(m_p)
+                    * torch.exp(logs_p.clamp(min=-15.0, max=15.0))
+                    * ns
+                )
+                z = self.flow(z_p, y_mask, g=g_f, reverse=True)
+                z_masked = (z * y_mask)[:, :, :max_len]
 
-        This is the training path with the random segment slice removed: the
-        posterior encoder produces z from the ground-truth spectrogram and the
-        decoder renders all of it, rather than one `segment_size` window. The
-        text encoder, alignment and duration predictor are not involved, so
-        comparing the result against the real waveform isolates the vocoder.
+            o = self.dec(z_masked, g=g_f)
 
-        Training only ever shows the decoder a ~0.37 s slice per utterance per
-        epoch, so the segment-scoped mel loss saturates long before the decoder
-        has actually converged. This is what makes that visible -- see
-        "val_vocoder_mel" in VitsModel.
-        """
-        g = self.emb_g(sid).unsqueeze(-1) if self.n_speakers > 1 else None
-        z, _m_q, _logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
-        return self.dec(z * y_mask, g=g), y_mask
+            return o, attn, y_mask, (z, z_p, m_p, logs_p)
+
+        def reconstruct(self, y, y_lengths, sid=None):
+            """Decode the posterior latent for a whole utterance (teacher forced)."""
+            g = self.emb_g(sid).unsqueeze(-1) if self.n_speakers > 1 else None
+            with torch.autocast(device_type=y.device.type, enabled=False):
+                y_f = y.float()
+                g_f = g.float() if g is not None else None
+                z, _m_q, _logs_q, y_mask = self.enc_q(y_f, y_lengths, g=g_f)
+                z_masked = z * y_mask
+            return self.dec(z_masked, g=g_f), y_mask
 
     def voice_conversion(self, y, y_lengths, sid_src, sid_tgt):
         assert self.n_speakers > 1, "n_speakers have to be larger than 1."

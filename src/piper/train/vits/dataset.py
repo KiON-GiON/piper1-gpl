@@ -634,6 +634,10 @@ class VitsDataModule(L.LightningDataModule):
                 batch_sampler=self._train_batch_sampler,
             )
 
+        return self._make_dataloader(
+            self.train_dataset, shuffle=True, drop_last=drop_last
+        )
+
     def test_dataloader(self):
         return self._make_dataloader(self.test_dataset)
 

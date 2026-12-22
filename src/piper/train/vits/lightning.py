@@ -131,6 +131,12 @@ class VitsModel(L.LightningModule):
         use_ema: bool = False,
         ema_decay: float = 0.999,
         freeze_encoders: bool = False,
+        ms_istft_vits: bool = False,
+        subbands: int = 4,
+        gen_istft_n_fft: int = 16,
+        gen_istft_hop_size: int = 4,
+        warmstart_skip_text_emb: bool = False,
+        warmstart_dp_to_det_dp: bool = False,
         segment_size: int = 8192,
         # Multi-Resolution STFT Discriminator (UnivNet/Vocos-style). Training-
         # only: sharpens spectral detail the period discriminators miss, at
@@ -197,8 +203,13 @@ class VitsModel(L.LightningModule):
             self.hparams.betas = ast.literal_eval(self.hparams.betas)
 
         expected_hop_length = reduce(operator.mul, self.hparams.upsample_rates, 1)
+        if self.hparams.ms_istft_vits:
+            expected_hop_length *= self.hparams.gen_istft_hop_size * self.hparams.subbands
         if expected_hop_length != hop_length:
-            raise ValueError("Upsample rates do not match hop length")
+            raise ValueError(
+                f"Upsample rates {self.hparams.upsample_rates} dan hop={expected_hop_length}, "
+                f"esperado {hop_length}"
+            )
 
         # Need to use manual optimization because we have multiple optimizers
         self.automatic_optimization = False
@@ -266,6 +277,10 @@ class VitsModel(L.LightningModule):
             noise_scale_delta=self.hparams.noise_scale_delta,
             use_spk_conditioned_encoder=self.hparams.use_spk_conditioned_encoder,
             use_prosody_aux=self.hparams.use_prosody_aux,
+            ms_istft_vits = self.hparams.ms_istft_vits,
+            subbands = self.hparams.subbands,
+            gen_istft_n_fft = self.hparams.gen_istft_n_fft,
+            gen_istft_hop_size = self.hparams.gen_istft_hop_size,
         )
         self.model_dur_disc: Optional[DurationDiscriminator] = None
         if self.hparams.use_dur_disc:
@@ -300,8 +315,13 @@ class VitsModel(L.LightningModule):
             self.model_g.enc_p.requires_grad_(False)
             self.model_g.enc_q.requires_grad_(False)
             self.model_g.dp.requires_grad_(False)
-            self.model_g.emb_g.requires_grad_(False)
-            _LOGGER.info("Frozen enc_p and enc_q for fine-tuning (AdaptVITS)")
+            if self.model_g.det_dp is not None:
+                self.model_g.det_dp.requires_grad_(False)
+            if self.model_g.prosody_head is not None:
+                self.model_g.prosody_head.requires_grad_(False)
+            if hasattr(self.model_g, "emb_g"):
+                self.model_g.emb_g.requires_grad_(False)
+            _LOGGER.info("Frozen enc_p, enc_q, dp, det_dp, prosody_head, emb_g")
 
     def forward(self, text, text_lengths, scales, sid=None):
         noise_scale = scales[0]
@@ -1056,17 +1076,47 @@ class VitsModel(L.LightningModule):
         _LOGGER.info(f"[warmstart] Copied {copied} vocoder parameters from {ckpt_path}")
 
     def _warmstart_from_ckpt(self, ckpt_path: str):
-        """Copy all matching-shape params from a checkpoint (non-strict)."""
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
-        old_sd = dict(ckpt["state_dict"])
-        ema_sd = ckpt.get("ema_state_dict")
-        if ema_sd:
-            for k, v in ema_sd.items():
-                full_key = k if k.startswith("model_g.") else f"model_g.{k}"
-                if full_key in old_sd:
-                    old_sd[full_key] = v
-        new_sd = self.state_dict()
 
+        if "state_dict" in ckpt:
+            old_sd = {
+                (k[7:] if k.startswith("module.") else k): v
+                for k, v in ckpt["state_dict"].items()
+            }
+            ema_sd = ckpt.get("ema_state_dict")
+            if ema_sd:
+                for k, v in ema_sd.items():
+                    full_key = k if k.startswith("model_g.") else f"model_g.{k}"
+                    if full_key in old_sd:
+                        old_sd[full_key] = v
+        elif "model" in ckpt:
+            old_sd = {
+                f"model_g.{k[7:] if k.startswith('module.') else k}": v
+                for k, v in ckpt["model"].items()
+            }
+            _LOGGER.info("[warmstart] Detectado .pth estilo MasayaKawamura ('model').")
+        else:
+            raise KeyError(f"{ckpt_path} no tiene clave 'state_dict' ni 'model'.")
+
+        if self.hparams.warmstart_skip_text_emb:
+            if old_sd.pop("model_g.enc_p.emb.weight", None) is not None:
+                _LOGGER.info("[warmstart] Saltando enc_p.emb.weight (vocab/idioma distinto).")
+
+        if self.hparams.warmstart_dp_to_det_dp and self.model_g.det_dp is not None:
+            mapped_cnt = 0
+            for k in list(old_sd.keys()):
+                if k.startswith("model_g.dp."):
+                    dst = "model_g.det_dp." + k[len("model_g.dp.") :]
+                    if dst not in old_sd:
+                        old_sd[dst] = old_sd[k]
+                        mapped_cnt += 1
+            if mapped_cnt:
+                _LOGGER.info(
+                    "[warmstart] Mapeados %s tensores de dp.* -> det_dp.* (SDP arranca fresco).",
+                    mapped_cnt,
+                )
+
+        new_sd = self.state_dict()
         copied, skipped = 0, 0
         for k, v in old_sd.items():
             if (k in new_sd) and (new_sd[k].shape == v.shape):
@@ -1076,27 +1126,18 @@ class VitsModel(L.LightningModule):
                 skipped += 1
 
         fresh = [
-            k
-            for k in new_sd
-            if (k not in old_sd) or (old_sd[k].shape != new_sd[k].shape)
+            k for k in new_sd if (k not in old_sd) or (old_sd[k].shape != new_sd[k].shape)
         ]
         zeroed = _zero_fresh_speaker_conditioning(new_sd, fresh)
 
         self.load_state_dict(new_sd, strict=False)
         _LOGGER.info(
-            "[warmstart] Copied %s parameters from %s (%s skipped; new modules "
-            "such as the MRD start fresh)",
+            "[warmstart] Copiados %s tensores desde %s (%s omitidos/nuevos, %s conds en cero).",
             copied,
             ckpt_path,
             skipped,
+            zeroed,
         )
-        if zeroed:
-            _LOGGER.info(
-                "[warmstart] The base has no speaker conditioning; zeroed %s "
-                "conditioning tensors so the model starts out as the base for "
-                "every speaker",
-                zeroed,
-            )
 
     def on_fit_start(self):
         # Called once at the start of fit()
